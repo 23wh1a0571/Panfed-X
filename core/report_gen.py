@@ -1,0 +1,57 @@
+import os, tempfile
+from datetime import datetime
+from fpdf import FPDF
+
+def clean(t):
+    return str(t).replace(chr(8212), '-').replace(chr(8211), '-').encode('latin-1', 'ignore').decode('latin-1')
+
+def generate_clinical_pdf(patient_info, morphometrics, risk_label, probs, recommendation, clinician_notes, snapshot_fig):
+    pdf = FPDF()
+    pdf.add_page()
+    pdf.set_fill_color(15, 23, 42)
+    pdf.rect(0, 0, 210, 28, 'F')
+    pdf.set_text_color(255, 255, 255)
+    pdf.set_font('Arial', 'B', 15)
+    pdf.cell(0, 10, 'PANFED-X: CLINICAL DIAGNOSTIC SUMMARY', ln=True, align='C')
+    pdf.set_font('Arial', '', 9)
+    pdf.cell(0, 6, clean(f'Federated Explainable AI Pancreatic Risk Assessment | {datetime.now().strftime("%Y-%m-%d %H:%M")}'), ln=True, align='C')
+    pdf.ln(10)
+    pdf.set_text_color(15, 23, 42)
+    pdf.set_font('Arial', 'B', 11)
+    pdf.cell(0, 8, '1. Patient Demographics & Biomarkers', ln=True)
+    pdf.set_font('Arial', '', 10)
+    pdf.cell(95, 6, clean(f'Patient ID: {patient_info["patient_id"]}'), border=1)
+    pdf.cell(95, 6, clean(f'Institution: {patient_info["hospital"]}'), border=1, ln=True)
+    pdf.cell(95, 6, clean(f'Age: {patient_info["age"]} yrs | CA 19-9: {patient_info["ca199"]} U/mL'), border=1)
+    pdf.cell(95, 6, clean(f'Modality: {patient_info["modality_mode"]}'), border=1, ln=True)
+    pdf.ln(5)
+    pdf.set_font('Arial', 'B', 11)
+    pdf.cell(0, 8, '2. PaNSegNet Morphometrics & Guideline Check', ln=True)
+    pdf.set_font('Arial', '', 10)
+    pdf.cell(63, 6, clean(f'Pancreas: {morphometrics["pancreas_vol_cm3"]} cm3'), border=1)
+    pdf.cell(63, 6, clean(f'Cyst Vol: {morphometrics["cyst_vol_cm3"]} cm3'), border=1)
+    pdf.cell(64, 6, clean(f'Max Diam: {morphometrics["max_diameter_mm"]} mm'), border=1, ln=True)
+    k_txt = 'ALERT: Cyst >= 30 mm (Kyoto High-Risk Criterion)' if morphometrics['kyoto_flag'] else 'Below 30 mm Kyoto Threshold'
+    pdf.cell(0, 6, clean(f'Guideline Status: {k_txt}'), border=1, ln=True)
+    pdf.ln(5)
+    pdf.set_font('Arial', 'B', 11)
+    pdf.cell(0, 8, '3. 3D DenseNet-121 Risk Stratification', ln=True)
+    pdf.set_font('Arial', 'B', 10)
+    pdf.cell(0, 7, clean(f'Risk Tier: {risk_label}'), border=1, ln=True)
+    pdf.set_font('Arial', '', 10)
+    pdf.cell(0, 6, clean(f'Probabilities -> No Risk: {probs[0]*100:.1f}% | Low Risk: {probs[1]*100:.1f}% | High Risk: {probs[2]*100:.1f}%'), border=1, ln=True)
+    pdf.multi_cell(0, 6, clean(f'Clinical Protocol: {recommendation}'), border=1)
+    pdf.ln(4)
+    pdf.set_font('Arial', 'B', 11)
+    pdf.cell(0, 8, '4. MRI & 3D Grad-CAM Saliency Snapshot', ln=True)
+    with tempfile.NamedTemporaryFile(delete=False, suffix='.png') as tmp:
+        snapshot_fig.savefig(tmp.name, dpi=150, bbox_inches='tight')
+        tpath = tmp.name
+    pdf.image(tpath, x=12, w=186)
+    os.remove(tpath)
+    pdf.ln(4)
+    pdf.set_font('Arial', 'B', 11)
+    pdf.cell(0, 8, '5. Clinician Sign-Off Notes', ln=True)
+    pdf.set_font('Arial', '', 10)
+    pdf.multi_cell(0, 6, clean(clinician_notes or 'Reviewed and confirmed.'), border=1)
+    return pdf.output(dest='S').encode('latin-1')

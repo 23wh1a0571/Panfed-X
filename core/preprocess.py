@@ -1,93 +1,60 @@
-import os
-import tkinter as tk
-from tkinter import filedialog
-from typing import Tuple, Optional
 import numpy as np
 import nibabel as nib
 from scipy.ndimage import zoom
-import torch
 
 
-class MRIPreprocessor:
-    def __init__(self, target_spacing: Tuple[float, float, float] = (1.0, 1.0, 1.0)):
-        self.target_spacing = target_spacing
+def process_single_nifti(file_path, target_shape=(64, 128, 128)):
+    img = nib.load(file_path)
+    orig_axcodes = "".join(nib.aff2axcodes(img.affine))
+    img = nib.as_closest_canonical(img)  # Enforce RAS+ orientation
 
-    def load_nifti(self, file_path: str):
-        nii = nib.load(file_path)
-        nii_ras = nib.as_closest_canonical(nii)
-        data = nii_ras.get_fdata(dtype=np.float32)
-        affine = nii_ras.affine
-        original_spacing = nii_ras.header.get_zooms()[:3]
-        return data, affine, original_spacing
+    zooms = [float(z) if z > 0 else 1.0 for z in img.header.get_zooms()[:3]]
+    data = img.get_fdata(dtype=np.float32)
+    if data.ndim == 4:
+        data = data[..., 0]
+    data = np.transpose(data, (2, 1, 0))
 
-    def resample_isotropic(self, volume: np.ndarray, original_spacing: Tuple[float, ...]):
-        zoom_factors = [
-            orig_s / target_s
-            for orig_s, target_s in zip(original_spacing, self.target_spacing)
-        ]
-        return zoom(volume, zoom=zoom_factors, order=3, prefilter=True)
+    orig_shape = data.shape
+    scale_factors = [t / s for t, s in zip(target_shape, orig_shape)]
+    resampled = zoom(data, scale_factors, order=1)
 
-    def normalize_intensity(self, volume: np.ndarray):
-        p_low = np.percentile(volume, 0.5)
-        p_high = np.percentile(volume, 99.5)
-        clipped = np.clip(volume, p_low, p_high)
-        foreground = clipped[clipped > 0]
-        if len(foreground) > 0:
-            mean = np.mean(foreground)
-            std = np.std(foreground) + 1e-8
-            normalized = (clipped - mean) / std
-        else:
-            normalized = (clipped - np.mean(clipped)) / (np.std(clipped) + 1e-8)
-        return normalized.astype(np.float32)
+    p_low, p_high = np.percentile(resampled, [0.5, 99.5])
+    clipped = np.clip(resampled, p_low, p_high)
 
-    def process_file(self, input_path: str, output_path: Optional[str] = None):
-        print(f"\n[Module 1] Processing: {input_path}")
-        data, affine, original_spacing = self.load_nifti(input_path)
-        print(f"  -> Original shape: {data.shape}, Spacing: {original_spacing}")
+    fg_mask = clipped > np.min(clipped)
+    mean = clipped[fg_mask].mean() if np.any(fg_mask) else clipped.mean()
+    std = clipped[fg_mask].std() if np.any(fg_mask) else clipped.std()
+    norm_vol = ((clipped - mean) / (std + 1e-7)).astype(np.float32)
 
-        resampled = self.resample_isotropic(data, original_spacing)
-        print(f"  -> Resampled shape: {resampled.shape}")
-
-        normalized = self.normalize_intensity(resampled)
-
-        tensor = torch.from_numpy(normalized).unsqueeze(0).unsqueeze(0)
-        print(f"  -> Tensor shape [B, C, D, H, W]: {tuple(tensor.shape)}")
-
-        if output_path:
-            os.makedirs(os.path.dirname(output_path), exist_ok=True)
-            np.save(output_path, normalized)
-            print(f"  -> Saved processed volume to: {output_path}")
-
-        return tensor
+    meta = {
+        "orig_shape": orig_shape,
+        "orig_orientation": orig_axcodes,
+        "voxel_spacing_mm": tuple(round(z, 2) for z in zooms),
+        "p05_p995": (round(float(p_low), 2), round(float(p_high), 2)),
+    }
+    return norm_vol, meta
 
 
-def select_file_via_dialog():
-    """Opens a native Windows file selection dialog."""
-    root = tk.Tk()
-    root.withdraw()
-    root.attributes("-topmost", True)
-
-    file_path = filedialog.askopenfilename(
-        title="Select an MRI NIfTI File",
-        filetypes=[
-            ("NIfTI Medical Image", "*.nii;*.nii.gz"),
-            ("All Files", "*.*")
-        ]
-    )
-    return file_path
-
-
-if __name__ == "__main__":
-    print("[Action Required] Opening file selector window... Please choose your MRI file.")
-    selected_path = select_file_via_dialog()
-
-    if selected_path:
-        filename = os.path.basename(selected_path)
-        base_name = filename.replace(".nii.gz", "").replace(".nii", "")
-        save_dest = os.path.join("data", "processed", f"{base_name}_norm.npy")
-
-        preprocessor = MRIPreprocessor(target_spacing=(1.0, 1.0, 1.0))
-        tensor = preprocessor.process_file(selected_path, output_path=save_dest)
-        print("\nModule 1 finished successfully!")
+def preprocess_multimodal(t1_path=None, t2_path=None, target_shape=(64, 128, 128)):
+    """
+    Fuses co-registered T1-w and T2-w MRI volumes into a [1, 2, 64, 128, 128] tensor.
+    Falls back cleanly if only T1-w or only T2-w is supplied.
+    """
+    if t1_path and t2_path:
+        v1, meta1 = process_single_nifti(t1_path, target_shape)
+        v2, _ = process_single_nifti(t2_path, target_shape)
+        stacked = np.stack([v1, v2], axis=0)[np.newaxis, ...]
+        meta1["modality_mode"] = "Dual-Channel (T1-w + T2-w)"
+        return stacked, meta1
+    elif t1_path:
+        v1, meta1 = process_single_nifti(t1_path, target_shape)
+        stacked = np.stack([v1, v1], axis=0)[np.newaxis, ...]
+        meta1["modality_mode"] = "Single-Channel Fallback (T1-w)"
+        return stacked, meta1
+    elif t2_path:
+        v2, meta2 = process_single_nifti(t2_path, target_shape)
+        stacked = np.stack([v2, v2], axis=0)[np.newaxis, ...]
+        meta2["modality_mode"] = "Single-Channel Fallback (T2-w)"
+        return stacked, meta2
     else:
-        print("[Cancelled] No file was selected.")
+        raise ValueError("At least one NIfTI file (T1-w or T2-w) must be provided.")

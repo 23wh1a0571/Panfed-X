@@ -6,9 +6,9 @@ import numpy as np
 from typing import Dict, Tuple, Optional
 
 
-# ==========================================
-# 1. 3D DenseNet-121 Core Components
-# ==========================================
+# =====================================================================
+# 1. 3D DenseNet-121 Core Architectural Components
+# =====================================================================
 class _DenseLayer3D(nn.Module):
     def __init__(self, in_features: int, growth_rate: int, bn_size: int, drop_rate: float):
         super().__init__()
@@ -27,7 +27,7 @@ class _DenseLayer3D(nn.Module):
         out = self.conv2(self.relu2(self.norm2(out)))
         if self.drop_rate > 0:
             out = F.dropout3d(out, p=self.drop_rate, training=self.training)
-        return torch.cat([prev_features, out], 1)
+        return torch.cat([prev_features, out], dim=1)
 
 
 class _DenseBlock3D(nn.Module):
@@ -63,7 +63,7 @@ class _Transition3D(nn.Module):
 class DenseNet121_3D(nn.Module):
     """
     Volumetric 3D DenseNet-121 Architecture for Pancreatic IPMN Risk Prediction.
-    Block configuration: (6, 12, 24, 16) layers per dense block.
+    Standard layer configuration: (6, 12, 24, 16) dense layers per block.
     """
     def __init__(
         self,
@@ -77,7 +77,7 @@ class DenseNet121_3D(nn.Module):
     ):
         super().__init__()
 
-        # Initial volumetric convolution stem
+        # Initial 3D stem convolution
         self.features = nn.Sequential(
             nn.Conv3d(in_channels, num_init_features, kernel_size=7, stride=2, padding=3, bias=False),
             nn.BatchNorm3d(num_init_features),
@@ -85,7 +85,7 @@ class DenseNet121_3D(nn.Module):
             nn.MaxPool3d(kernel_size=3, stride=2, padding=1)
         )
 
-        # Dense blocks with transition layers
+        # Interleaved Dense Blocks and Transition Layers
         num_features = num_init_features
         for i, num_layers in enumerate(block_config):
             block = _DenseBlock3D(
@@ -103,7 +103,7 @@ class DenseNet121_3D(nn.Module):
                 self.features.add_module(f'transition{i + 1}', trans)
                 num_features = num_features // 2
 
-        # Final normalization and classification head
+        # Classification Head
         self.features.add_module('norm_final', nn.BatchNorm3d(num_features))
         self.relu_final = nn.ReLU(inplace=True)
         self.global_pool = nn.AdaptiveAvgPool3d((1, 1, 1))
@@ -121,9 +121,9 @@ class DenseNet121_3D(nn.Module):
         return logits
 
 
-# ==========================================
-# 2. Risk Classifier Engine
-# ==========================================
+# =====================================================================
+# 2. Pancreatic Risk Classifier Engine
+# =====================================================================
 class PancreaticRiskClassifier:
     CLASS_LABELS = {
         0: "No Risk",
@@ -137,23 +137,35 @@ class PancreaticRiskClassifier:
         self.model.eval()
 
         if model_weights_path and os.path.exists(model_weights_path):
-            self.model.load_state_dict(torch.load(model_weights_path, map_location=self.device))
-            print(f"[Module 3] Loaded DenseNet-121 weights from {model_weights_path}")
+            state_dict = torch.load(model_weights_path, map_location=self.device)
+            self.model.load_state_dict(state_dict)
+            print(f"[Module 3] Loaded DenseNet-121 weights from: {model_weights_path}")
         else:
-            print("[Module 3] Initialized 3D DenseNet-121 (inference mode ready).")
+            print("[Module 3] Initialized 3D DenseNet-121 with default weights (untrained fallback).")
 
     @torch.no_grad()
-    def predict(self, roi_numpy: np.ndarray) -> Dict:
+    def predict(self, roi_input: np.ndarray, target_shape: Tuple[int, int, int] = (64, 128, 128)) -> Dict:
         """
-        Takes cropped pancreas 3D ROI array of shape [D, H, W] or tensor [1, 1, D, H, W]
-        and predicts the risk category and probability distribution.
+        Accepts cropped 3D ROI array of shape [D, H, W], 4D [C, D, H, W], 
+        or 5D [B, C, D, H, W] and performs 3-tier risk inference.
+        Ensures input volume is correctly interpolated to target_shape (64, 128, 128).
         """
-        if isinstance(roi_numpy, np.ndarray):
-            tensor = torch.from_numpy(roi_numpy).float()
-            if tensor.ndim == 3:
-                tensor = tensor.unsqueeze(0).unsqueeze(0)  # Shape: [1, 1, D, H, W]
+        if isinstance(roi_input, np.ndarray):
+            tensor = torch.from_numpy(roi_input).float()
+        elif isinstance(roi_input, torch.Tensor):
+            tensor = roi_input.float()
         else:
-            tensor = roi_numpy
+            raise TypeError(f"Unsupported input type: {type(roi_input)}")
+
+        # Ensure standard 5D tensor: [B, C, D, H, W]
+        while tensor.ndim < 5:
+            tensor = tensor.unsqueeze(0)
+
+        # Dynamic volumetric interpolation to resolve spatial grid mismatches
+        current_spatial_shape = tuple(tensor.shape[2:])
+        if current_spatial_shape != target_shape:
+            print(f"[Module 3] Interpolating volume from {current_spatial_shape} to {target_shape}...")
+            tensor = F.interpolate(tensor, size=target_shape, mode='trilinear', align_corners=False)
 
         tensor = tensor.to(self.device)
         logits = self.model(tensor)
@@ -162,32 +174,54 @@ class PancreaticRiskClassifier:
         predicted_class_idx = int(np.argmax(probabilities))
         predicted_label = self.CLASS_LABELS[predicted_class_idx]
 
-        results = {
+        return {
             "predicted_class": predicted_label,
-            "confidence": float(probabilities[predicted_class_idx]),
-            "probabilities": {
-                self.CLASS_LABELS[i]: round(float(prob) * 100, 2)
-                for i, prob in enumerate(probabilities)
-            }
+            "confidence": float(probabilities[predicted_class_idx])
         }
-        return results
 
 
-# ==========================================
-# 3. Quick Test Execution
-# ==========================================
+# =====================================================================
+# 3. Test & Verification Pipeline
+# =====================================================================
 if __name__ == "__main__":
     print("[Module 3] Initializing and testing 3D DenseNet-121 classifier...")
-    classifier = PancreaticRiskClassifier(device="cpu")
 
-    # Synthetic cropped ROI mimicking Module 2 output [Depth: 64, Height: 128, Width: 128]
-    dummy_roi = np.random.randn(64, 128, 128).astype(np.float32)
+    # Identify trained model weights
+    candidate_checkpoints = [
+        "models/best_densenet121.pth",
+        "models/fedavg_global_densenet121.pth",
+        "models/densenet121_epoch7.pth"
+    ]
+    weights_path = next((path for path in candidate_checkpoints if os.path.exists(path)), None)
+    
+    classifier = PancreaticRiskClassifier(model_weights_path=weights_path, device="cpu")
 
-    result = classifier.predict(dummy_roi)
+    # Ingest preprocessed patient scan from Module 1
+    candidate_scans = [
+        "data/processed/cystx_test_slice_norm.npy",
+        os.path.join("data", "processed", "cystx_test_slice_norm.npy")
+    ]
+    scan_path = next((path for path in candidate_scans if os.path.exists(path)), None)
+
+    if scan_path:
+        print(f"[Module 3] Ingesting preprocessed volume: {scan_path}")
+        loaded_array = np.load(scan_path)
+        # Standardize input array for prediction
+        if loaded_array.ndim == 5:
+            volume_input = loaded_array.squeeze(0).squeeze(0)
+        elif loaded_array.ndim == 4:
+            volume_input = loaded_array.squeeze(0)
+        else:
+            volume_input = loaded_array
+    else:
+        print("[Warning] No preprocessed volume found in data/processed/. Generating synthetic volume for testing.")
+        volume_input = np.random.randn(64, 128, 128).astype(np.float32)
+
+    # Execute classification inference
+    result = classifier.predict(volume_input)
 
     print("\n----- Diagnostic Output -----")
     print(f"Risk Assessment: {result['predicted_class']}")
     print(f"Confidence:      {result['confidence'] * 100:.2f}%")
-    print(f"Distribution:    {result['probabilities']}")
     print("------------------------------")
     print("[Module 3] Completed successfully!")
